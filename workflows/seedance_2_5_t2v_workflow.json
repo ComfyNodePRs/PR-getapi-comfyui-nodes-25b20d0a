@@ -1,0 +1,39 @@
+{
+  "last_node_id": 2,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "GetAPISeedanceVideoNode",
+      "pos": [120, 140],
+      "size": [420, 260],
+      "properties": {},
+      "widgets_values": [
+        "Minimalist basalt pavilion reflected in calm water at sunrise, 24fps dolly",
+        "bytedance/seedance-2.5",
+        "1080p",
+        5,
+        ""
+      ],
+      "outputs": [
+        { "name": "video_url", "type": "STRING", "links": [] },
+        { "name": "local_mp4_path", "type": "STRING", "links": [] },
+        { "name": "task_id", "type": "STRING", "links": [] },
+        { "name": "generation_id", "type": "STRING", "links": [1] }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "GetAPIReceiptLookupNode",
+      "pos": [610, 140],
+      "size": [340, 180],
+      "properties": {},
+      "inputs": [
+        { "name": "generation_id", "type": "STRING", "link": 1 }
+      ],
+      "widgets_values": ["", ""]
+    }
+  ],
+  "links": [[1, 1, 3, 2, 0, "STRING"]],
+  "version": 0.4
+}

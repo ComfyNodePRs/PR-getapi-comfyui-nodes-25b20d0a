@@ -1,0 +1,44 @@
+{
+  "last_node_id": 2,
+  "last_link_id": 1,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "GetAPINanoBananaImageNode",
+      "pos": [100, 140],
+      "size": [420, 250],
+      "properties": {},
+      "widgets_values": [
+        "Overhead editorial product photo of matte espresso brewer on walnut slab",
+        "google/nano-banana-3",
+        "2K",
+        "16:9",
+        ""
+      ],
+      "outputs": [
+        { "name": "image", "type": "IMAGE", "links": [1] },
+        { "name": "saved_path", "type": "STRING", "links": [] },
+        { "name": "generation_id", "type": "STRING", "links": [] }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "GetAPIKlingWanVideoNode",
+      "pos": [590, 140],
+      "size": [420, 270],
+      "properties": {},
+      "inputs": [
+        { "name": "image", "type": "IMAGE", "link": 1 }
+      ],
+      "widgets_values": [
+        "Subtle steam rising smoothly from ceramic cup, locked tripod macro shot",
+        "kuaishou/kling-4.0",
+        5,
+        "1080P",
+        ""
+      ]
+    }
+  ],
+  "links": [[1, 1, 0, 2, 0, "IMAGE"]],
+  "version": 0.4
+}

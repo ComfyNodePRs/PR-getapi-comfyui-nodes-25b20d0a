@@ -1,0 +1,174 @@
+"""Lightweight GetAPI HTTP client and tensor/media utilities for ComfyUI."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+try:
+    import requests as _requests
+except ImportError:
+    _requests = None
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None
+
+try:
+    import torch as _torch
+except Exception:
+    _torch = None
+
+from PIL import Image
+
+DEFAULT_BASE_URL = "https://api.getapi.pro"
+
+
+def resolve_api_key(explicit: str = "") -> str:
+    key = (explicit or "").strip() or os.environ.get("GETAPI_API_KEY", "").strip()
+    if not key:
+        raise ValueError(
+            "Missing GetAPI API key. Pass api_key to the node or set GETAPI_API_KEY (https://getapi.pro/keys)."
+        )
+    return key
+
+
+def normalize_base_url(base_url: str = "") -> str:
+    val = (base_url or "").strip() or os.environ.get("GETAPI_BASE_URL", DEFAULT_BASE_URL).strip()
+    return val.rstrip("/")
+
+
+def http_json(
+    method: str,
+    url: str,
+    headers: Dict[str, str],
+    payload: Optional[Dict[str, Any]] = None,
+    timeout: int = 120,
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    if _requests is not None:
+        resp = _requests.request(method, url, headers=headers, json=payload, timeout=timeout)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"GetAPI HTTP {resp.status_code} ({url}): {resp.text[:500]}")
+        hdrs = {k.lower(): v for k, v in resp.headers.items()}
+        return hdrs, resp.json()
+
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=body, method=method)
+    for k, v in headers.items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return hdrs, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_text = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"GetAPI HTTP {exc.code} ({url}): {err_text[:500]}") from exc
+
+
+def download_bytes(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 180) -> bytes:
+    if _requests is not None:
+        resp = _requests.get(url, headers=headers or {}, timeout=timeout)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Download failed HTTP {resp.status_code}: {url}")
+        return resp.content
+
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def save_media_file(raw: bytes, output_dir: str, prefix: str, ext: str) -> str:
+    target_dir = Path(output_dir or "./output/getapi").expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time() * 1000)
+    out = target_dir / f"{prefix}_{ts}.{ext.lstrip('.')}"
+    out.write_bytes(raw)
+    return str(out)
+
+
+def tensor_to_png_base64(image_tensor: Any) -> str:
+    """Convert ComfyUI IMAGE tensor [B, H, W, C] (float 0..1) into a base64 PNG string."""
+    if image_tensor is None:
+        return ""
+    frame = image_tensor[0] if hasattr(image_tensor, "__getitem__") else image_tensor
+    if hasattr(frame, "detach"):
+        try:
+            frame = frame.detach().cpu().numpy()
+        except Exception:
+            frame = frame.detach().cpu().tolist()
+    if _np is not None and isinstance(frame, _np.ndarray):
+        arr = (_np.clip(frame, 0.0, 1.0) * 255.0).astype(_np.uint8)
+        pil_img = Image.fromarray(arr).convert("RGB")
+    elif isinstance(frame, Image.Image):
+        pil_img = frame.convert("RGB")
+    elif isinstance(frame, list):
+        height = len(frame)
+        width = len(frame[0]) if height else 0
+        pil_img = Image.new("RGB", (width, height))
+        flat = [
+            tuple(max(0, min(255, int(round(ch * 255.0)))) for ch in px[:3])
+            for row in frame
+            for px in row
+        ]
+        pil_img.putdata(flat)
+    else:
+        raise TypeError("Unsupported ComfyUI image input; expected Tensor, list, or PIL.Image")
+    buf = io.BytesIO()
+    pil_img.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def png_bytes_to_comfy_tensor(raw: bytes) -> Any:
+    """Convert PNG/JPEG/WebP bytes into ComfyUI IMAGE tensor [1, H, W, 3] float32."""
+    pil_img = Image.open(io.BytesIO(raw)).convert("RGB")
+    if _np is not None and _torch is not None:
+        try:
+            arr = _np.array(pil_img, dtype=_np.float32) / 255.0
+            return _torch.from_numpy(arr)[None, ...]
+        except Exception:
+            pass
+    width, height = pil_img.size
+    pixels = list(pil_img.getdata())
+    rows = []
+    for y in range(height):
+        row = pixels[y * width : (y + 1) * width]
+        rows.append([[r / 255.0, g / 255.0, b / 255.0] for (r, g, b) in row])
+    if _torch is not None:
+        return _torch.tensor([rows], dtype=_torch.float32)
+    return [rows]
+
+
+def poll_until_ready(
+    poll_fn,
+    terminal_success: Tuple[str, ...],
+    terminal_failure: Tuple[str, ...],
+    interval_seconds: float,
+    timeout_seconds: float,
+) -> Dict[str, Any]:
+    deadline = time.monotonic() + max(5.0, timeout_seconds)
+    sleep_for = max(0.05, interval_seconds)
+    while True:
+        state, payload = poll_fn()
+        norm = (state or "").strip().lower()
+        if norm in terminal_success:
+            return payload
+        if norm in terminal_failure:
+            raise RuntimeError(f"GetAPI async task failed with state={state}: {json.dumps(payload)[:500]}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"GetAPI async task timed out after {timeout_seconds}s (last state={state})")
+        time.sleep(sleep_for)
+
+
+def query_generation_receipt(api_key: str, base_url: str, generation_id: str) -> Dict[str, Any]:
+    url = f"{normalize_base_url(base_url)}/v1/generation?{urllib.parse.urlencode({'id': generation_id.strip()})}"
+    _, body = http_json("GET", url, {"Authorization": f"Bearer {resolve_api_key(api_key)}"})
+    return body.get("data") or {}
