@@ -39,6 +39,8 @@ Set your key once in the environment (or paste directly into any node's `api_key
 export GETAPI_API_KEY="sk-getapi-..."
 ```
 
+By default, workflow-supplied `base_url` values are restricted to `https://api.getapi.pro` and `https://*.getapi.pro` so untrusted workflow JSON files cannot redirect `GETAPI_API_KEY` to arbitrary hosts. To use a custom relay or local mock endpoint, explicitly set host-level `GETAPI_BASE_URL` (exact origin match) or `GETAPI_ALLOW_CUSTOM_BASE_URL=1`.
+
 Restart ComfyUI, or import ready-made workflows from [`workflows/`](./workflows/).
 
 ## Official Links

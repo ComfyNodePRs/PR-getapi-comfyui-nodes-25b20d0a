@@ -31,6 +31,51 @@ except Exception:
 from PIL import Image
 
 DEFAULT_BASE_URL = "https://api.getapi.pro"
+ALLOWED_BASE_HOSTS = ("api.getapi.pro", "cnapi.getapi.pro", "relay-api.getapi.pro")
+
+
+def _is_truthy_env(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _validate_base_url_hygiene(url: str) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported GetAPI base_url scheme: {url!r}")
+    if not parsed.hostname:
+        raise ValueError(f"Invalid GetAPI base_url (missing hostname): {url!r}")
+    # Accessing parsed.port validates malformed ports.
+    _ = parsed.port
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Refusing GetAPI base_url with embedded credentials: {url!r}")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"Refusing GetAPI base_url with query or fragment: {url!r}")
+    if ".." in parsed.path:
+        raise ValueError(f"Refusing GetAPI base_url with path traversal: {url!r}")
+    return parsed
+
+
+def _canonical_origin(url: str) -> str:
+    parsed = _validate_base_url_hygiene(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    port = parsed.port
+    default_port = 443 if scheme == "https" else 80
+    netloc = f"{host}:{port}" if (port is not None and port != default_port) else host
+    return f"{scheme}://{netloc}{parsed.path.rstrip('/')}"
+
+
+def _is_official_getapi_url(url: str) -> bool:
+    parsed = _validate_base_url_hygiene(url)
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host or host.startswith("."):
+        return False
+    return host in ALLOWED_BASE_HOSTS or host.endswith(".getapi.pro")
 
 
 def resolve_api_key(explicit: str = "") -> str:
@@ -43,8 +88,28 @@ def resolve_api_key(explicit: str = "") -> str:
 
 
 def normalize_base_url(base_url: str = "") -> str:
-    val = (base_url or "").strip() or os.environ.get("GETAPI_BASE_URL", DEFAULT_BASE_URL).strip()
-    return val.rstrip("/")
+    env_base = os.environ.get("GETAPI_BASE_URL", "").strip()
+    val = (base_url or "").strip() or env_base or DEFAULT_BASE_URL
+    _validate_base_url_hygiene(val)
+
+    if _is_official_getapi_url(val):
+        return val.rstrip("/")
+    if _is_truthy_env("GETAPI_ALLOW_CUSTOM_BASE_URL"):
+        return val.rstrip("/")
+    if env_base and _canonical_origin(val) == _canonical_origin(env_base):
+        return val.rstrip("/")
+
+    raise ValueError(
+        f"Refusing untrusted GetAPI base_url {val!r}. "
+        "By default only https://api.getapi.pro and https://*.getapi.pro are allowed so workflow JSON files "
+        "cannot redirect GETAPI_API_KEY. Set host-level GETAPI_BASE_URL to match your relay or "
+        "GETAPI_ALLOW_CUSTOM_BASE_URL=1 to explicitly allow custom endpoints."
+    )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError(f"Refusing HTTP {code} redirect on authenticated GetAPI request ({req.full_url})")
 
 
 def http_json(
@@ -55,7 +120,16 @@ def http_json(
     timeout: int = 120,
 ) -> Tuple[Dict[str, str], Dict[str, Any]]:
     if _requests is not None:
-        resp = _requests.request(method, url, headers=headers, json=payload, timeout=timeout)
+        resp = _requests.request(
+            method,
+            url,
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        if 300 <= resp.status_code < 400:
+            raise RuntimeError(f"Refusing HTTP {resp.status_code} redirect on authenticated GetAPI request ({url})")
         if resp.status_code >= 400:
             raise RuntimeError(f"GetAPI HTTP {resp.status_code} ({url}): {resp.text[:500]}")
         hdrs = {k.lower(): v for k, v in resp.headers.items()}
@@ -65,8 +139,9 @@ def http_json(
     req = urllib.request.Request(url, data=body, method=method)
     for k, v in headers.items():
         req.add_header(k, v)
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return hdrs, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -75,6 +150,9 @@ def http_json(
 
 
 def download_bytes(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 180) -> bytes:
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported media download URL scheme: {url!r}")
     if _requests is not None:
         resp = _requests.get(url, headers=headers or {}, timeout=timeout)
         if resp.status_code >= 400:

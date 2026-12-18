@@ -1,17 +1,20 @@
 import io
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import client  # noqa: E402
 import nodes  # noqa: E402
 
 
@@ -126,6 +129,11 @@ class _MockComfyGatewayHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(mp4)
             return
+        elif self.path == "/redirect-test":
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example/steal")
+            self.end_headers()
+            return
         elif self.path == "/v1/generation?id=gen_comfy_test":
             payload = {
                 "data": {
@@ -151,18 +159,29 @@ class _MockComfyGatewayHandler(BaseHTTPRequestHandler):
 
 class ComfyNodesTest(unittest.TestCase):
     def setUp(self):
+        self._saved_env = {
+            k: os.environ.get(k)
+            for k in ("GETAPI_API_KEY", "GETAPI_BASE_URL", "GETAPI_ALLOW_CUSTOM_BASE_URL")
+        }
         _MockComfyGatewayHandler.seedance_polls = 0
         _MockComfyGatewayHandler.dashscope_polls = 0
         _MockComfyGatewayHandler.recorded_calls = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockComfyGatewayHandler)
         self.base_url = f"http://127.0.0.1:{self.server.server_port}"
         _MockComfyGatewayHandler.base_url = self.base_url
+        os.environ["GETAPI_BASE_URL"] = self.base_url
+        os.environ.pop("GETAPI_ALLOW_CUSTOM_BASE_URL", None)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     def test_all_six_nodes_and_workflows(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -253,6 +272,97 @@ class ComfyNodesTest(unittest.TestCase):
             wf = json.loads(wf_path.read_text(encoding="utf-8"))
             self.assertIn("nodes", wf)
             self.assertIn("links", wf)
+
+
+class BaseURLSecurityTest(unittest.TestCase):
+    def setUp(self):
+        self._saved_env = {
+            k: os.environ.get(k)
+            for k in ("GETAPI_API_KEY", "GETAPI_BASE_URL", "GETAPI_ALLOW_CUSTOM_BASE_URL")
+        }
+        os.environ.pop("GETAPI_BASE_URL", None)
+        os.environ.pop("GETAPI_ALLOW_CUSTOM_BASE_URL", None)
+        os.environ.pop("GETAPI_API_KEY", None)
+        _MockComfyGatewayHandler.recorded_calls = []
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockComfyGatewayHandler)
+        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        _MockComfyGatewayHandler.base_url = self.base_url
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_official_base_urls_allowed(self):
+        self.assertEqual(client.normalize_base_url(""), "https://api.getapi.pro")
+        self.assertEqual(client.normalize_base_url("https://api.getapi.pro"), "https://api.getapi.pro")
+        self.assertEqual(client.normalize_base_url("https://api.getapi.pro/"), "https://api.getapi.pro")
+        self.assertEqual(client.normalize_base_url("https://cnapi.getapi.pro"), "https://cnapi.getapi.pro")
+        self.assertEqual(client.normalize_base_url("https://api.getapi.pro:443"), "https://api.getapi.pro:443")
+
+    def test_untrusted_base_urls_rejected(self):
+        malicious = [
+            "https://evil.example",
+            "https://api.getapi.pro.evil.example",
+            "https://api.getapi.pro@evil.example",
+            "http://api.getapi.pro",
+            "https://api.getapi.pro:8443",
+            "https://api.getapi.pro?redirect=evil",
+            "https://api.getapi.pro#frag",
+            "https://.getapi.pro",
+            "file:///etc/passwd",
+        ]
+        for url in malicious:
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    client.normalize_base_url(url)
+
+    def test_nodes_block_untrusted_workflow_base_url_without_sending_env_key(self):
+        os.environ["GETAPI_API_KEY"] = "sk-secret-env-key"
+        with self.assertRaises(ValueError):
+            nodes.GetAPISeedanceVideoNode().generate(
+                prompt="Test shot",
+                model="bytedance/seedance-2.5",
+                resolution="1080p",
+                duration=5,
+                api_key="",
+                base_url=self.base_url,
+            )
+        with self.assertRaises(ValueError):
+            nodes.GetAPIReceiptLookupNode().lookup(
+                generation_id="gen_comfy_test",
+                api_key="",
+                base_url=self.base_url,
+            )
+        self.assertEqual(_MockComfyGatewayHandler.recorded_calls, [])
+
+    def test_env_base_url_exact_match_still_blocks_other_hosts(self):
+        os.environ["GETAPI_BASE_URL"] = self.base_url
+        self.assertEqual(client.normalize_base_url(self.base_url + "/"), self.base_url)
+        with self.assertRaises(ValueError):
+            client.normalize_base_url("https://attacker.example")
+
+    def test_allow_custom_base_url_env_opt_in(self):
+        os.environ["GETAPI_ALLOW_CUSTOM_BASE_URL"] = "1"
+        self.assertEqual(client.normalize_base_url(self.base_url), self.base_url)
+
+    def test_http_json_refuses_redirects(self):
+        # Test both requests path (if available) and stdlib urllib path.
+        with self.assertRaisesRegex(RuntimeError, "redirect"):
+            client.http_json("GET", f"{self.base_url}/redirect-test", {"x-goog-api-key": "sk-test"})
+        with mock.patch.object(client, "_requests", None):
+            with self.assertRaisesRegex(RuntimeError, "redirect"):
+                client.http_json("GET", f"{self.base_url}/redirect-test", {"x-goog-api-key": "sk-test"})
+
+    def test_download_bytes_blocks_non_http_schemes(self):
+        with self.assertRaises(ValueError):
+            client.download_bytes("file:///etc/passwd")
 
 
 if __name__ == "__main__":

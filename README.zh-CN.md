@@ -26,4 +26,6 @@ pip install -r requirements.txt
 
 在系统环境变量配置 `GETAPI_API_KEY`（或在节点输入框直接填写），重启 ComfyUI 后即可从 `workflows/` 目录拖入示例工作流直接运行。
 
+安全说明：默认情况下，工作流中的 `base_url` 仅允许 `https://api.getapi.pro` 及 `https://*.getapi.pro`，防止不可信工作流静默将 `GETAPI_API_KEY` 发往第三方地址。如需连接自建中转或本地测试服务，请在宿主机显式设置环境变量 `GETAPI_BASE_URL`（需与节点地址完全一致）或 `GETAPI_ALLOW_CUSTOM_BASE_URL=1`。
+
 - [ComfyUI 接入专页](https://getapi.pro/zh-cn/docs/comfyui) ｜ [AI 视频 API 方案与实时价格](https://getapi.pro/zh-cn/solutions/ai-video-api) ｜ [透明美元价目表](https://getapi.pro/zh-cn/pricing) ｜ [Telegram 开发者群](https://t.me/getapipro)
