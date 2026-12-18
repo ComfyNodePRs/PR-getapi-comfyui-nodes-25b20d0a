@@ -12,4 +12,4 @@ Homepage = "https://getapi.pro/docs/comfyui"
 [tool.comfy]
 PublisherId = "getapi-pro"
 DisplayName = "GetAPI AI Video & Image Nodes"
-Icon = "https://getapi.pro/favicon.ico"
+Icon = "https://getapi.pro/favicon.svg"
